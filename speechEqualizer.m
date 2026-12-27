@@ -1,3 +1,4 @@
+
 function results = speechEqualizer(options)
     util = signalUtilities();
     if nargin < 1 || isempty(options), options = struct(); end
@@ -19,12 +20,33 @@ function results = speechEqualizer(options)
     gainsLin = 10 .^ (gainsDb / 20);
 
     eqMain = runEQ(xOrig, fsOrig, bands, gainsDb, opts.filterFamily, opts.filterSubtype, opts.filterOrder, util);
+    fprintf('\n%-6s | %-17s | %8s | %6s\n', 'Band', 'Edges (Hz)', 'Gain(dB)', 'Order');
+    for k = 1:size(bands, 1)
+        flt = eqMain.bandFilters{k};
+        if isempty(flt)
+            fprintf('%-6d | %7.0f - %-7.0f | %+8.2f | %6s\n', k, bands(k,1), bands(k,2), gainsDb(k), 'skip');
+        else
+            fprintf('%-6d | %7.0f - %-7.0f | %+8.2f | %6d\n', k, bands(k,1), bands(k,2), gainsDb(k), flt.order);
+        end
+    end
+    if opts.plotAllBands && (opts.showPlots || opts.savePlots)
+        for k = 1:length(eqMain.bandFilters)
+            flt = eqMain.bandFilters{k};
+            if isempty(flt), continue; end
+            resp = util.computeFilterResponses(flt, 2048, []);
+            ttl = sprintf('Band %d: %g-%g Hz (%s, order %d)', k, bands(k,1), bands(k,2), eqMain.family, flt.order);
+            sf = '';
+            if opts.savePlots, sf = fullfile(opts.outputDir, sprintf('EQ_Band_%d_%s.png', k, eqMain.family)); end
+            fh = util.plotFilterAnalysis(flt, resp, ttl, sf);
+            if ~opts.showPlots, close(fh); end
+        end
+    end
     [yOut, fsOut] = resampleSig(eqMain.yEqualized, fsOrig, opts.outputFs, util);
 
     savedFiles = struct();
     if opts.saveOutput
         wavP = fullfile(opts.outputDir, sprintf('EQ_Output_%s_%dHz.wav', upper(opts.filterFamily), util.manualRound(fsOut)));
-        saveWav(yOut, fsOut, wavP);
+        saveWav(yOut, util.manualRound(fsOut), wavP);
         savedFiles.mainOutput = wavP;
     end
     if opts.playAudio, sound(yOut, fsOut); end
@@ -32,15 +54,36 @@ function results = speechEqualizer(options)
     demo = struct();
     if opts.runComparison
         if strcmpi(opts.filterFamily, 'FIR')
-            eqFIR = eqMain; eqIIR = runEQ(xOrig, fsOrig, bands, gainsDb, 'IIR', 'butter', 3, util);
+            eqFIR = eqMain;
+            eqIIR = runEQ(xOrig, fsOrig, bands, gainsDb, 'IIR', 'butter', 3, util);
         else
-            eqIIR = eqMain; eqFIR = runEQ(xOrig, fsOrig, bands, gainsDb, 'FIR', 'hamming', 512, util);
+            eqIIR = eqMain;
+            eqFIR = runEQ(xOrig, fsOrig, bands, gainsDb, 'FIR', 'hamming', 512, util);
         end
         [y4x, fs4x] = resampleSig(eqFIR.yEqualized, fsOrig, 4*fsOrig, util);
         [yH,  fsH]  = resampleSig(eqFIR.yEqualized, fsOrig, 0.5*fsOrig, util);
+        if opts.saveOutput
+            wav4x = fullfile(opts.outputDir, sprintf('EQ_FIR_4x_%dHz.wav', util.manualRound(fs4x)));
+            wavH  = fullfile(opts.outputDir, sprintf('EQ_FIR_0p5x_%dHz.wav', util.manualRound(fsH)));
+            saveWav(y4x, util.manualRound(fs4x), wav4x);
+            saveWav(yH,  util.manualRound(fsH),  wavH);
+            savedFiles.output4x   = wav4x;
+            savedFiles.outputHalf = wavH;
+        end
         demo = struct('eqFIR', eqFIR, 'eqIIR', eqIIR, 'y4x', y4x, 'fs4x', fs4x, 'yHalf', yH, 'fsHalf', fsH);
         if opts.showPlots || opts.savePlots
-            plotEQ(xOrig, eqMain.yEqualized, fsOrig, y4x, fs4x, yH, fsH, opts, util);
+            plotEQ(xOrig, eqMain.yEqualized, fsOrig, y4x, fs4x, yH, fsH, opts, util, eqMain);
+            fCmp = figure('Name', 'FIR vs IIR PSD', 'Color', 'w');
+            [fP, ~, pOrig] = util.computeWelchPSD(mean(xOrig, 2), fsOrig, 2048, 1024, 4096);
+            [~,  ~, pFIR]  = util.computeWelchPSD(mean(eqFIR.yEqualized, 2), fsOrig, 2048, 1024, 4096);
+            [~,  ~, pIIR]  = util.computeWelchPSD(mean(eqIIR.yEqualized, 2), fsOrig, 2048, 1024, 4096);
+            plot(fP, pOrig); hold on; plot(fP, pFIR); plot(fP, pIIR); hold off;
+            xlim([0 min(20000, fsOrig/2)]);
+            xlabel('Hz'); ylabel('PSD (dB/Hz)'); title('Welch PSD: Original vs FIR vs IIR');
+            legend('Original', sprintf('FIR (%s, N=%d)', eqFIR.subtype, eqFIR.order), ...
+                sprintf('IIR (%s, N=%d)', eqIIR.subtype, eqIIR.order));
+            if opts.savePlots, print(fCmp, fullfile(opts.outputDir, 'EQ_FIR_vs_IIR.png'), '-dpng'); end
+            if ~opts.showPlots, close(fCmp); end
         end
     end
 
@@ -51,24 +94,25 @@ end
 
 function o = defaultOpts(o, util)
     root = fileparts(mfilename('fullpath'));
-    if ~isfield(o, 'interactive'),   o.interactive   = true; end
-    if ~isfield(o, 'audioFile') || isempty(o.audioFile), o.audioFile = fullfile(root, 'data', 'Audio', 'demo_podcast_speech.wav'); end
-    if ~isfield(o, 'bandMode'),      o.bandMode      = 'preset'; end
-    if ~isfield(o, 'customBands'),   o.customBands   = []; end
-    if ~isfield(o, 'gainsDb') || isempty(o.gainsDb), o.gainsDb = [-6 -2 0 3 5 2 -2 -6]; end
-    if ~isfield(o, 'filterFamily'),  o.filterFamily  = 'FIR'; end
-    if ~isfield(o, 'filterSubtype') || isempty(o.filterSubtype), o.filterSubtype = 'hamming'; end
-    if ~isfield(o, 'filterOrder') || isempty(o.filterOrder)
-        if strcmpi(o.filterFamily, 'FIR'), o.filterOrder = 512; else, o.filterOrder = 3; end
+    defs = struct('interactive', true, 'audioFile', fullfile(root, 'data', 'Audio', 'demo_podcast_speech.wav'), ...
+        'bandMode', 'preset', 'customBands', [], 'gainsDb', [-6 -2 0 3 5 2 -2 -6], ...
+        'filterFamily', 'FIR', 'filterSubtype', 'hamming', 'outputFs', [], ...
+        'runComparison', true, 'playAudio', false, 'saveOutput', true, ...
+        'showPlots', true, 'savePlots', true, 'plotAllBands', false, ...
+        'outputDir', fullfile(root, 'output'));
+    fn = fieldnames(defs);
+    for k = 1:length(fn)
+        if ~isfield(o, fn{k}) || (isempty(o.(fn{k})) && ~isempty(defs.(fn{k})))
+            o.(fn{k}) = defs.(fn{k});
+        end
     end
-    if ~isfield(o, 'outputFs'),      o.outputFs      = []; end
-    if ~isfield(o, 'runComparison'), o.runComparison = true; end
-    if ~isfield(o, 'playAudio'),     o.playAudio     = false; end
-    if ~isfield(o, 'saveOutput'),    o.saveOutput    = true; end
-    if ~isfield(o, 'showPlots'),     o.showPlots     = true; end
-    if ~isfield(o, 'savePlots'),     o.savePlots     = true; end
-    if ~isfield(o, 'plotAllBands'),  o.plotAllBands  = false; end
-    if ~isfield(o, 'outputDir') || isempty(o.outputDir), o.outputDir = fullfile(root, 'output'); end
+    if ~isfield(o, 'filterOrder') || isempty(o.filterOrder)
+        if strcmpi(o.filterFamily, 'FIR')
+            o.filterOrder = 128;
+        else
+            o.filterOrder = 3;
+        end
+    end
     util.ensureFolder(o.outputDir);
 end
 
@@ -87,10 +131,22 @@ function o = askInputs(o, ~)
         if ~isempty(g), o.gainsDb = g; end
     end
     fam = input('Filter [1=FIR, 2=IIR]: ');
-    if fam == 2
-        o.filterFamily = 'IIR'; o.filterSubtype = 'butter'; o.filterOrder = 3;
+    if ~isempty(fam) && fam == 2
+        o.filterFamily = 'IIR';
+        tChoice = input('IIR Type [1=Butterworth, 2=Chebyshev I, 3=Chebyshev II]: ');
+        if isequal(tChoice, 2), o.filterSubtype = 'cheby1';
+        elseif isequal(tChoice, 3), o.filterSubtype = 'cheby2';
+        else, o.filterSubtype = 'butter'; end
+        ordIn = input('Filter order (Enter for default 3): ');
+        if isempty(ordIn), o.filterOrder = 3; else, o.filterOrder = ordIn; end
     else
-        o.filterFamily = 'FIR'; o.filterSubtype = 'hamming'; o.filterOrder = 512;
+        o.filterFamily = 'FIR';
+        wChoice = input('FIR Window [1=Hamming, 2=Hanning, 3=Blackman]: ');
+        if isequal(wChoice, 2), o.filterSubtype = 'hann';
+        elseif isequal(wChoice, 3), o.filterSubtype = 'blackman';
+        else, o.filterSubtype = 'hamming'; end
+        ordIn = input('Filter order (Enter for default 128): ');
+        if isempty(ordIn), o.filterOrder = 128; else, o.filterOrder = ordIn; end
     end
     fsIn = input('Output Fs (Enter to keep original): ');
     if ~isempty(fsIn), o.outputFs = fsIn; end
@@ -123,46 +179,43 @@ function eq = runEQ(x, fs, bands, gainsDb, fam, sub, ord, util)
         y = y + A(k) * util.applyFilter(flt, x);
         flts{k} = flt;
     end
-    pk = max(abs(y(:))); if pk > 0.99, y = 0.99 * y / pk; end
+    pk = max(abs(y(:)));
+    if pk > 0.99
+        sc = 0.99 / pk; y = sc * y;
+        warning('speechEqualizer:peakNorm', 'Peak normalization applied in runEQ (scale factor = %.4f, %.2f dB); effective gains are shifted.', sc, 20*log10(sc));
+    end
     eq = struct('family', upper(fam), 'subtype', sub, 'order', ord, 'bandFilters', {flts}, 'yEqualized', y);
 end
 
 function [y, fsT] = resampleSig(x, fsO, fsT, util)
-    r = fsT / fsO; nC = size(x, 2);
-    if abs(r - 1) < 1e-6, y = x; return; end
-    rUp = util.manualRound(r);
-    if rUp >= 2 && abs(r - rUp) < 1e-6
-        lpf = util.designFIRWindow(80, 0.45*fsO, fsO*rUp, 'low', 'hamming', true);
-        y = zeros(size(x,1)*rUp, nC);
-        for c = 1:nC, y(:,c) = rUp * util.applyFilter(lpf, upsample(x(:,c), rUp)); end
-        return;
-    end
-    rDn = util.manualRound(fsO / fsT);
-    if rDn >= 2 && abs(fsO/fsT - rDn) < 1e-6
-        lpf = util.designFIRWindow(80, 0.45*fsT, fsO, 'low', 'hamming', true);
-        d1 = downsample(util.applyFilter(lpf, x(:,1)), rDn);
-        y = zeros(length(d1), nC); y(:,1) = d1;
-        for c = 2:nC, y(:,c) = downsample(util.applyFilter(lpf, x(:,c)), rDn); end
-        return;
-    end
+    if abs(fsT / fsO - 1) < 1e-6, y = x; return; end
     P = util.manualRound(fsT); Q = util.manualRound(fsO);
     y = resample(x, P, Q);
 end
 
 function saveWav(y, fs, p)
-    pk = max(abs(y(:))); if pk > 0.99, y = 0.99 * y / pk; end
+    pk = max(abs(y(:)));
+    if pk > 0.99
+        sc = 0.99 / pk; y = sc * y;
+        warning('speechEqualizer:saveNorm', 'Peak normalization applied in saveWav (scale factor = %.4f, %.2f dB); effective gains are shifted.', sc, 20*log10(sc));
+    end
     audiowrite(p, y, fs);
 end
 
-function plotEQ(x, y, fs, y4, fs4, yH, fsH, opts, util)
-    xm = mean(x, 2); ym = mean(y, 2); N = length(xm);
-    fV = linspace(-fs/2, fs/2, N); pm = (fV >= 0) & (fV <= min(20000, fs/2));
+function plotEQ(x, y, fs, y4, fs4, yH, fsH, opts, util, eqInfo)
+    xm = mean(x, 2); ym = mean(y, 2); xm = xm(:); ym = ym(:); N = length(xm);
+    nHalf = util.manualFloor(N / 2);
+    fV = (0:nHalf)' * fs / N; pm = fV <= min(20000, fs/2);
+    X = fft(xm); Y = fft(ym);
+    X = X(1:(nHalf + 1)); Y = Y(1:(nHalf + 1));
     f1 = figure('Name', 'EQ Comparison', 'Color', 'w');
-    subplot(2,1,1); plot(fV(pm), 20*log10(abs(fftshift(fft(xm(pm))))/N + 1e-12)); hold on;
-    plot(fV(pm), 20*log10(abs(fftshift(fft(ym(pm))))/N + 1e-12)); hold off; title('FFT Spectrum'); xlabel('Hz');
+    subplot(2,1,1); plot(fV(pm), 20*log10(abs(X(pm))/N + 1e-12)); hold on;
+    plot(fV(pm), 20*log10(abs(Y(pm))/N + 1e-12)); hold off;
+    title('FFT Spectrum'); xlabel('Hz'); ylabel('dB'); legend('Original', 'Equalized');
     [fP, ~, p0] = util.computeWelchPSD(xm, fs, 2048, 1024, 4096);
     [~,  ~, p1] = util.computeWelchPSD(ym, fs, 2048, 1024, 4096);
-    subplot(2,1,2); plot(fP, p0); hold on; plot(fP, p1); hold off; title('Welch PSD'); xlabel('Hz');
+    subplot(2,1,2); plot(fP, p0); hold on; plot(fP, p1); hold off;
+    title('Welch PSD'); xlabel('Hz'); ylabel('dB/Hz'); legend('Original', 'Equalized');
     if opts.savePlots, print(f1, fullfile(opts.outputDir, 'EQ_Comparison.png'), '-dpng'); end
     if ~opts.showPlots, close(f1); end
 
@@ -173,4 +226,35 @@ function plotEQ(x, y, fs, y4, fs4, yH, fsH, opts, util)
     subplot(2,1,2); plot(fH, pH); title('0.5x Downsampled PSD'); xlabel('Hz');
     if opts.savePlots, print(f2, fullfile(opts.outputDir, 'EQ_Resampling.png'), '-dpng'); end
     if ~opts.showPlots, close(f2); end
+
+    yAlign = ym; famLbl = '';
+    if nargin >= 10 && ~isempty(eqInfo)
+        famLbl = eqInfo.family;
+        if strcmpi(eqInfo.family, 'FIR')
+            lag = util.manualRound(eqInfo.order / 2);
+            if lag > 0 && lag < N, yAlign = [ym((lag + 1):end); zeros(lag, 1)]; end
+        end
+    end
+    nSeg = min(N, util.manualRound(0.5 * fs));
+    tSeg = (0:(nSeg - 1))' / fs;
+    f3 = figure('Name', 'EQ Time-Domain Comparison', 'Color', 'w');
+    plot(tSeg, xm(1:nSeg)); hold on; plot(tSeg, yAlign(1:nSeg)); hold off;
+    xlabel('Time (s)'); ylabel('Amplitude');
+    title(sprintf('Time-Domain Comparison (0-%.2f s, %s)', tSeg(end), famLbl));
+    legend('Original', 'Equalized');
+    if opts.savePlots, print(f3, fullfile(opts.outputDir, 'EQ_TimeDomain.png'), '-dpng'); end
+    if ~opts.showPlots, close(f3); end
+
+    f4 = figure('Name', 'EQ Spectrogram', 'Color', 'w');
+    [S0, fS, tS] = util.computeSTFT(xm, fs, 1024, 256, 1024);
+    [S1, ~,  ~]  = util.computeSTFT(ym, fs, 1024, 256, 1024);
+    cHi = max([S0(:); S1(:)]);
+    cLo = max(min([S0(:); S1(:)]), cHi - 100);
+    if cHi <= cLo, cHi = cLo + 1; end
+    subplot(2,1,1); imagesc(tS, fS, S0); axis xy; ylim([0 min(20000, fs/2)]); caxis([cLo cHi]); colorbar;
+    title('Original Spectrogram (dB)'); xlabel('Time (s)'); ylabel('Hz');
+    subplot(2,1,2); imagesc(tS, fS, S1); axis xy; ylim([0 min(20000, fs/2)]); caxis([cLo cHi]); colorbar;
+    title('Equalized Spectrogram (dB)'); xlabel('Time (s)'); ylabel('Hz');
+    if opts.savePlots, print(f4, fullfile(opts.outputDir, 'EQ_Spectrogram.png'), '-dpng'); end
+    if ~opts.showPlots, close(f4); end
 end
